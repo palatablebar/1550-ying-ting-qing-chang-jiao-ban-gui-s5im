@@ -5,8 +5,20 @@ from hashlib import sha256
 from json import dumps
 from struct import pack
 
+from ..shift_handoff.service import (
+    build_handoff_orders, build_shift_handoff, create_handoff_orders,
+    find_ticket, handoff_order_evidence, handoff_reconciliation,
+    revise_handoff, schedule_shift_handoff, ticket_dossier,
+)
 from .control import accountable_plan, document_control
 from .contracts import BatchReceipt, LedgerCheck, POLICY_VERSION
+
+# 交班移交单的近义入口保留在 M8 模块内，便于按单号或凭证对账。
+plan_shift_handoff = schedule_shift_handoff
+create_shift_handoff = build_shift_handoff
+shift_handoff = schedule_shift_handoff
+query_handoff_ticket = ticket_dossier
+query_by_key = ticket_dossier
 
 
 def evidence_bytes(value):
@@ -31,7 +43,7 @@ def policy_fingerprint(capacity,mode,feature_id,model_kind):
     return stable_digest((capacity,mode,model_kind,POLICY_VERSION,feature_id))[:16]
 
 
-def check_flow(intake, windows, dispatched):
+def check_flow(intake, windows, dispatched, handoff=None):
     decisions=tuple(dispatched.jobs)
     source=tuple(windows.live)
     if sorted(item.key for item in decisions) != sorted(item.key for item in source):
@@ -49,13 +61,17 @@ def check_flow(intake, windows, dispatched):
     treated.extend(ref for ref,_ in windows.excluded)
     if len(treated)!=len(sources) or set(treated)!=sources or len(sources)+len(intake.issues)!=intake.source_rows:
         raise ArithmeticError('版次保留、分窗及隔离无法对账')
+    handoff_values = handoff or {}
     return LedgerCheck(raw=intake.source_rows,isolated=len(intake.issues),mature_excluded=len(windows.excluded),
                        scored=len(decisions),capacity=dispatched.capacity,resource_used=by_group.total(),
-                       balance=dispatched.balance,states=tuple(sorted(disposition.items())))
+                       balance=dispatched.balance,states=tuple(sorted(disposition.items())),
+                       transferred=int(handoff_values.get('transferred', 0) or 0),
+                       released=int(handoff_values.get('released', 0) or 0),
+                       reserved=int(handoff_values.get('reserved', 0) or 0))
 
 
-def close_batch(dataset,intake,windows,dispatched,feature_id,model_kind,mode):
-    counts=check_flow(intake,windows,dispatched)
+def close_batch(dataset,intake,windows,dispatched,feature_id,model_kind,mode,handoff=None):
+    counts=check_flow(intake,windows,dispatched,handoff)
     upload=data_fingerprint(dataset)
     settings=policy_fingerprint(dispatched.capacity,mode,feature_id,model_kind)
     decisions=tuple((job.key,job.state,job.cost,job.reason,job.estimate) for job in dispatched.jobs)

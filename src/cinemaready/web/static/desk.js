@@ -5,8 +5,8 @@ const code = document.body.dataset.endpoint;
 const endpoint = `/api/${code}`;
 const nav = [...document.querySelectorAll('[data-stage]')];
 let currentBatch = null;
-const order = {key:'单号',zone:'作业区',estimate:'估计',interval:'估计区间',state:'处置',cost:'用量',reason:'原因码',evidence:'处理依据',drivers:'主要影响项',missing:'缺测量',hits:'命中规则'};
-const visibleOrder = ['key','zone','estimate','state','cost'];
+const order = {key:'单号',zone:'影厅/作业区',prediction:'模型预测',estimate:'校准估计',lower:'区间下界',upper:'区间上界',interval:'估计区间',state:'处置',destination:'交班去向',cost:'用量',reason:'原因码',evidence:'处理依据',drivers:'主要影响项',missing:'缺测量',rules:'命中规则',hits:'规则码',hall_window_label:'影厅窗口'};
+const visibleOrder = ['key','zone','prediction','interval','rules','state','destination','hall_window_label','cost'];
 let ledger;
 let focus = 6;
 let currentItem;
@@ -129,6 +129,65 @@ function showDetail() {
         }});
         card.append(plan);
     }
+    const handoffRows = panel.executable_handoff_orders?.length ? panel.executable_handoff_orders : panel.handoff_orders;
+    if (handoffRows?.length) {
+        const handoffModel = panel.executable_handoff || panel.handoff || ledger.handoff;
+        const handoffReceiptRows = panel.executable_handoff_reconciliation?.length
+            ? panel.executable_handoff_reconciliation : panel.handoff_reconciliation;
+        card.append(node('h3',panel.handoff_title || '下一班未闭环移交单','inner-heading'));
+        const composer = node('form',undefined,'handoff-composer');
+        composer.id = 'handoff-decision-form';
+        const capLabel = node('label','下一班工位','handoff-control');
+        const capInput = document.createElement('input');
+        capInput.type = 'number'; capInput.min = '0'; capInput.max = '60'; capInput.id = 'handoff-capacity';
+        capInput.value = String(handoffModel?.capacity ?? ledger.capacity);
+        capLabel.append(capInput);
+        const reserveLabel = node('label','预留紧场工位','handoff-control');
+        const reserveInput = document.createElement('input');
+        reserveInput.type = 'number'; reserveInput.min = '0'; reserveInput.max = '60'; reserveInput.id = 'handoff-reserve';
+        reserveInput.value = String(handoffModel?.reserved ?? 0);
+        reserveLabel.append(reserveInput);
+        const submit = node('button','按选择生成移交单','ghost');
+        submit.type = 'submit';
+        composer.append(capLabel,reserveLabel,submit);
+        const choices = node('div',undefined,'handoff-choices');
+        for (const item of handoffRows) {
+            const key = item['关联单据'];
+            const row = node('label',undefined,'handoff-choice');
+            row.append(node('span',`${key} · ${item['原处置']} · ${item['影厅']}`));
+            const select = document.createElement('select');
+            select.dataset.key = key;
+            for (const [value,label] of [['继续移交','带原窗口/预测继续'],['释放回池','释放回池']]) {
+                const option = document.createElement('option');
+                option.value = value; option.textContent = label;
+                option.selected = item['交班去向'] === value;
+                if (value === '释放回池' && item['已通知'] !== '—') option.disabled = true;
+                select.append(option);
+            }
+            row.append(select);
+            choices.append(row);
+        }
+        const choiceDetails = node('details',undefined,'rejected');
+        choiceDetails.append(node('summary',`调整 ${handoffRows.length} 张单的去向`),choices);
+        composer.append(choiceDetails);
+        composer.addEventListener('submit', submitHandoffDecisions);
+        card.append(composer);
+
+        const handoffKeys = ['关联单据','影厅','模型预测','预测区间','命中规则','原处置','影厅窗口','交班去向','移交扣减工位','释放工位','已通知'];
+        const handoffTable = rowsTable(handoffRows,handoffKeys,{
+            labels: Object.fromEntries(handoffKeys.map(key => [key,key])),
+            linkKey:'关联单据',
+            choose: record => {
+                const ticket = ledger.rows.find(item => item.key === record['关联单据']);
+                if (ticket) inspect(ticket);
+            }
+        });
+        card.append(handoffTable);
+        const receipt = node('details',undefined,'rejected');
+        receipt.append(node('summary',`移交工位对账 · ${panel.handoff_reconciliation?.length || 0} 项`));
+        showTables(receipt,handoffReceiptRows || []);
+        card.append(receipt);
+    }
     showTables(card,panel.records);
     if (panel.errors.length > 0) {
         const rejected = node('details',undefined,'rejected');
@@ -151,7 +210,10 @@ function showQueue() {
     const sought = byId('filter').value.trim().toLocaleLowerCase('zh-CN');
     const state = byId('status-filter').value;
     const rows = ledger.rows.filter(item => (!state || item.state === state) &&
-          (!sought || [item.key,item.zone,item.reason,item.evidence].some(text => text.toLocaleLowerCase('zh-CN').includes(sought))));
+          (!sought || [item.key,item.zone,item.reason,item.evidence,item.destination,
+              item.hall_window_label,...(item.rules || item.hits || [])]
+              .filter(Boolean)
+              .some(text => text.toLocaleLowerCase('zh-CN').includes(sought))));
     byId('row-count').textContent = `${rows.length}/${ledger.rows.length} 条`;
     byId('work-rows').replaceChildren(rows.length ? rowsTable(rows,visibleOrder,{labels:order,choose:inspect}) : node('p','当前条件下没有匹配单据','empty'));
 }
@@ -190,6 +252,36 @@ async function prepare() {
     } catch (error) {
         appendStatus(error.message,true);
         byId('retry').hidden = false;
+    }
+}
+
+async function submitHandoffDecisions(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const decisions = {};
+    form.querySelectorAll('select[data-key]').forEach(select => {
+        decisions[select.dataset.key] = select.value;
+    });
+    const payload = {
+        capacity: ledger.capacity,
+        strategy: ledger.mode,
+        next_capacity: byId('handoff-capacity').valueAsNumber,
+        reserve: byId('handoff-reserve').valueAsNumber,
+        decisions,
+    };
+    if (currentBatch) Object.assign(payload,currentBatch);
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    appendStatus('正在生成下一班移交单');
+    try {
+        const result = await requestResult('/run',{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),
+        });
+        redraw(result);
+        appendStatus('移交单与工位凭证已更新');
+    } catch (error) {
+        appendStatus(error.message,true);
+        submit.disabled = false;
     }
 }
 

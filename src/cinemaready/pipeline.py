@@ -10,6 +10,10 @@ from .slot_backcheck import service as calibration_service
 from .programming_mix import service as monitor_service
 from .usher_windows import service as dispatch_service
 from .hall_handover import service as audit_service
+from .shift_handoff import (
+    build_shift_handoff, handoff_order_evidence, schedule_shift_handoff,
+    ticket_dossier, window_evidence as handoff_planner_window,
+)
 from .turnover_calendar import contracts as window_contract
 
 PRESET = Path(__file__).resolve().parents[2] / 'sample_data' / 'show_handoffs_sample.json'
@@ -62,9 +66,14 @@ def rows_for(plan, scored, vectors):
         else:
             driver = ' · '.join(f'{amount:+.2f}' for amount in point.contributions)
         interval = ('–' if job.lower is None else f'{job.lower:.2f}–{job.upper:.2f}')
-        order.append({'key': job.key, 'zone': job.cohort, 'estimate': job.estimate, 'interval': interval,
-                      'state': job.state, 'cost': job.cost, 'reason': job.reason, 'evidence': job.summary,
+        order.append({'key': job.key, 'zone': job.cohort, 'estimate': job.estimate,
+                      'prediction': job.estimate, 'model_prediction': job.estimate,
+                      'lower': job.lower, 'upper': job.upper,
+                      'interval': interval, 'prediction_interval': interval,
+                      'state': job.state, 'disposition': job.state,
+                      'cost': job.cost, 'reason': job.reason, 'evidence': job.summary,
                       'drivers': driver, 'missing': len(point.missing), 'hits': list(job.rule_hits),
+                      'rules': list(job.rule_hits),
                       'measurements': dict(zip(('seats', 'filled', 'spill', 'minutes', 'bins', 'stairs'), point.input_values, strict=True)),
                       'unmeasured': list(point.missing), 'operations': feature_service.business_factors(vectors[job.key])})
     return order
@@ -112,7 +121,11 @@ class ShiftDossier:
         return audit_service.close_batch(self.raw_forms,self.accepted,self.history,plan,self.feature_stamp.fingerprint,self.forecaster.name,mode)
 
 
-def execute(documents, capacity=12, mode='balanced', *, as_of=96):
+def execute(documents, capacity=12, mode='balanced', *, as_of=96,
+            handoff=None, decisions=None, next_capacity=None, next_shift_capacity=None,
+            handoff_capacity=None, handoff_used=None, used=None,
+            reserve=None, reserved=None, tight=(), carry=(), release=(), released=(),
+            notified=(), **handoff_options):
     if type(as_of) is not int or as_of not in range(91,3651):
         raise ValueError('截至工日超出当前排班表')
     if not isinstance(documents,(tuple,list)) or not 1<=len(documents)<=2500:
@@ -135,8 +148,41 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         {'label': '额度结余', 'value': allocation.balance},
     ]
     vectors = {item.key: item for item in features.live}
+    source_records = {item.key: item for item in intake.entries}
     row_list = rows_for(allocation, scored, vectors)
+    for row in row_list:
+        source_record = source_records.get(row['key'])
+        if source_record is not None:
+            row['revision'] = source_record.revision
+            row['received'] = source_record.received
+            row['day'] = source_record.day
     operating_rows = dispatch_service.operating_ledger(row_list)
+    notified_keys = {
+        item.get('关联单据') for item in operating_rows
+        if isinstance(item, dict) and item.get('关联单据')
+        and ('通知' in str(item.get('业务安排', '')) or '联系' in str(item.get('业务安排', '')))
+    }
+    operating_by_key = {}
+    for item in operating_rows:
+        if isinstance(item, dict) and item.get('关联单据'):
+            operating_by_key.setdefault(item['关联单据'], []).append(item)
+    for row in row_list:
+        # 倒排凭证优先：它和工作台「清场倒排窗口」表使用同一组 start/finish。
+        related = operating_by_key.get(row['key'], ())
+        timed = next((item for item in related if '片尾后最晚开工' in item), None)
+        source = {**row, **(timed or {})}
+        hall_window = handoff_planner_window(source)
+        row['hall_window'] = hall_window
+        row['window'] = hall_window
+        row['cleaning_window'] = hall_window
+        row['screen_window'] = hall_window
+        row['window_label'] = hall_window['label']
+        row['hall_window_label'] = hall_window['label']
+        row['影厅窗口'] = hall_window['label']
+        row['notified'] = row['key'] in notified_keys
+        row['已通知'] = row['notified']
+        if timed and timed.get('业务安排'):
+            row['notification_arrangement'] = timed['业务安排']
     overtime = calibration_service.boundary_diagnostics(evaluated, 15)
     sector = calibration_service.sector_replay(evaluated, 15)
     operating_shift = monitor_service.shop_floor_shift(features.train, features.live)
@@ -167,12 +213,87 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         current = vectors[row['key']]
         row['alternatives'] = feature_service.render_interventions(current, state, estimate)
         row['joint_experiments'] = feature_service.render_joint_experiments(current,state,estimate)
+
+    handoff_payload = handoff if isinstance(handoff, dict) else {}
+    handoff_decisions = decisions if decisions is not None else handoff_payload.get('decisions')
+    handoff_capacity = (next_capacity if next_capacity is not None
+                        else next_shift_capacity if next_shift_capacity is not None
+                        else handoff_capacity if handoff_capacity is not None
+                        else handoff_payload.get('next_capacity', handoff_payload.get('capacity', capacity)))
+    handoff_used_value = handoff_used if handoff_used is not None else (
+        used if used is not None else handoff_payload.get('used', 0))
+    handoff_reserve = reserve if reserve is not None else (
+        reserved if reserved is not None else handoff_payload.get('reserve', handoff_payload.get('reserved', 0)))
+    handoff_tight = tight or handoff_payload.get('tight', ())
+    handoff_carry = carry or handoff_payload.get('carry', ())
+    handoff_release = release or released or handoff_payload.get(
+        'release', handoff_payload.get('released', ()))
+    handoff_notified_values = [notified] if isinstance(notified, str) else list(notified or ())
+    handoff_notified = tuple(set(handoff_notified_values)
+                             | set(handoff_payload.get('notified', ())) | notified_keys)
+    handoff_plan = build_shift_handoff(
+        row_list, handoff_decisions, capacity=handoff_capacity,
+        used=handoff_used_value, reserve=handoff_reserve, tight=handoff_tight,
+        carry=handoff_carry, release=handoff_release, notified=handoff_notified,
+        run_id=closed.stamp,
+        **{k: v for k, v in handoff_options.items()
+           if k in {'incoming', 'default_action', 'strict', 'opening_balance', 'actual_balance'}},
+    )
+    handoff_plan['current_capacity'] = capacity
+    handoff_plan['current_used'] = allocation.capacity - allocation.balance
+    handoff_plan['current_balance'] = allocation.balance
+    handoff_plan['本班已用工位'] = allocation.capacity - allocation.balance
+    handoff_plan['本班额度结余'] = allocation.balance
+    executable_handoff = schedule_shift_handoff(
+        row_list, handoff_decisions, capacity=handoff_capacity,
+        used=handoff_used_value, reserve=handoff_reserve, tight=handoff_tight,
+        carry=handoff_carry, release=handoff_release, notified=handoff_notified,
+        run_id=closed.stamp,
+        **{k: v for k, v in handoff_options.items()
+           if k in {'incoming', 'default_action', 'strict', 'opening_balance', 'actual_balance'}},
+    )
+    continuation_orders = handoff_order_evidence(handoff_plan)
+    executable_orders = handoff_order_evidence(executable_handoff)
+    for row in row_list:
+        indexed = executable_handoff['ticket_index'].get(row['key'])
+        if indexed is not None and indexed.get('action'):
+            row['destination'] = indexed.get('去向') or indexed.get('destination')
+            row['handoff_action'] = indexed.get('action')
+    details[7]['handoff'] = handoff_plan
+    details[7]['continuation_handoff'] = handoff_plan
+    details[7]['executable_handoff'] = executable_handoff
+    details[7]['shift_handoff'] = handoff_plan
+    details[7]['handoff_sheet'] = handoff_plan
+    details[7]['handoff_orders'] = continuation_orders
+    details[7]['executable_handoff_orders'] = executable_orders
+    details[7]['handoff_title'] = '下一班未闭环移交单'
+    details[7]['handoff_reconciliation'] = handoff_plan['reconciliation']
+    details[7]['executable_handoff_reconciliation'] = executable_handoff['reconciliation']
+    details[7]['records'].extend(handoff_plan['reconciliation'])
+    handoff_orders = continuation_orders
     details[7]['records'].extend(audit_service.site_checklist(row_list))
     details[7]['records'].extend(audit_service.intervention_summary(row_list))
     overview_report = {'capacity' : capacity, 'mode': mode, 'as_of': as_of, 'sample_hash': closed.batch_hash,
               'policy_hash': closed.policy_hash, 'feature_stamp': state.fingerprint,
               'model': kernel.name, 'run_id': closed.stamp, 'object_name': DISPLAY['object_name'],
               'unit': DISPLAY['unit'], 'sections': details, 'flow_counts': list(states.items()),
+              'handoff': handoff_plan,
+              'continuation_handoff': handoff_plan,
+              'executable_handoff': executable_handoff,
+              'scheduled_handoff': executable_handoff,
+              'shift_handoff': handoff_plan,
+              'next_shift': handoff_plan,
+              'open_handoffs': handoff_plan,
+              'handoff_sheet': handoff_plan,
+              'handoff_orders': handoff_orders,
+              'executable_handoff_orders': executable_orders,
+              'handoff_voucher': handoff_plan['receipt'],
+              'voucher': handoff_plan['receipt'],
+              'handoff_reconciliation': handoff_plan['reconciliation'],
+              'ticket_index': {key: ticket_dossier(handoff_plan, key)
+                               for key in handoff_plan['ticket_index']},
+              'executable_ticket_index': {key: ticket_dossier(executable_handoff, key)
+                                          for key in executable_handoff['ticket_index']},
               'measures': {'seats': ('总座数', '席'),
  'filled': ('本场上座', '%'),
  'spill': ('报告污渍点', '处'),
@@ -185,3 +306,12 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
 def preview(capacity=12, mode='balanced'):
     fixture = open_fixture()
     return execute(fixture['records'], capacity, mode, as_of=fixture['as_of'])
+
+
+def query_ticket(report, key):
+    """从完整 execute/preview 凭证按单号取预测、区间和交班去向。"""
+    return ticket_dossier(report.get('handoff', report), key)
+
+
+find_ticket = query_ticket
+query_by_key = query_ticket

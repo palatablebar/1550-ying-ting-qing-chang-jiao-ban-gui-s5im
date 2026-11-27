@@ -153,3 +153,11 @@ tr:hover td { background: var(--wash); }
   .timeline .track-meter { height: 22px; }
   .timeline .desk-grid { grid-template-areas: 'visual visual' 'evidence queue'; }
 }
+
+.handoff-composer { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin: 10px var(--pad); padding: 10px; border: 1px solid #37636a; border-radius: 10px; background: rgba(145,218,206,.06); }
+.handoff-control { display: grid; gap: 4px; font-size: 12px; color: var(--quiet); }
+.handoff-control input { width: 88px; padding: 6px 8px; }
+.handoff-composer > .ghost { padding: 8px 12px; }
+.handoff-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin-top: 10px; }
+.handoff-choice { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,.03); font-size: 12px; }
+.handoff-choice select { max-width: 150px; }
